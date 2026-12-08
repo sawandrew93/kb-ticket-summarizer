@@ -1,13 +1,13 @@
 # KB Ticket Summarizer
 
-A Python-based tool that extracts support tickets from Odoo, uses AI (Ollama) to automatically summarize them, and ingests the summaries into a WordPress knowledge base.
+A Python-based tool that extracts support tickets from Odoo, uses local AI models to automatically summarize them.
 
 ## Overview
 
 This project automates the process of converting helpdesk tickets into knowledge base articles. It:
 1. **Extracts** tickets from Odoo's helpdesk module via XML-RPC API
 2. **Summarizes** tickets using a remote Ollama LLM API with secure authentication
-3. **Prepares** content for WordPress knowledge base ingestion
+3. **Prepares** content for knowledge base ingestion
 
 This is particularly useful for organizations that want to build searchable documentation from resolved support tickets while maintaining security through API key authentication.
 
@@ -82,7 +82,7 @@ This is particularly useful for organizations that want to build searchable docu
 Run the ticket extraction script with interactive filtering:
 
 ```bash
-python extract_tickets.py
+python fetch_tickets.py
 ```
 
 **Filter Options**:
