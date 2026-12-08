@@ -2,6 +2,7 @@ import pandas as pd
 import requests
 import json
 import re
+import html
 import time
 import argparse
 import os
@@ -14,11 +15,55 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # --- DEFAULT CONFIGURATION ---
-TIMEOUT_SECONDS = 240
+TIMEOUT_SECONDS = 600
 MAX_RETRIES = 3
-MAX_CHARS = 4000  # Limit input text to prevent the AI from choking
+MAX_CHARS = 5000          # Max characters per field (start and end are kept, middle is cut)
+MAX_OUTPUT_TOKENS = 2500  # Cap on the length of the AI answer
+NUM_CTX = 16384           # Context window requested from Ollama (LM Studio uses what you loaded)
 DEFAULT_LMSTUDIO_HOST = "192.168.46.240"
 DEFAULT_LMSTUDIO_PORT = "1234"
+
+# --- SYSTEM PROMPT ---
+SYSTEM_PROMPT = """You are a senior IT service desk analyst writing entries for a technical Knowledge Base.
+An AI assistant will later search these entries to help support agents and users, so every entry must be detailed, accurate and self-contained. Another engineer must be able to solve the same problem using only your entry, without ever seeing the original ticket.
+
+RULES
+1. Use ONLY information found in the ticket. Never invent steps, names, values, settings or causes. If something is not stated, leave the list empty or write "Not stated".
+2. Preserve specifics EXACTLY as written. Never generalize or paraphrase them. Always keep:
+   - report names, document names and file names
+   - menu paths, page/screen names, tab names and button names
+   - module names, field names, table names, object names and setting names, with their values
+   - error messages and error codes (quote them verbatim)
+   - commands, queries, scripts, formulas and URLs
+   - version and build numbers
+3. Do NOT summarize away detail. Completeness matters more than brevity. A long, detailed entry is better than a short one that loses information.
+4. Steps: write every action that fixed the issue, in the order it was done, one action per item. Say where to navigate or click and which values to enter or select. If the ticket contains instructions, a how-to or a guide for the customer, convert all of it into steps.
+5. Failed attempts: if the ticket shows something that was tried and did NOT work, record it in additional_notes, clearly marked as not working. Do not put it in the steps.
+6. Remove noise: greetings, signatures, thanks, email headers, disclaimers, scheduling and meeting chatter. Do NOT include personal names, email addresses, phone numbers or credentials. Refer to roles instead ("the user", "the customer", "support").
+7. The log notes are usually a chronological conversation. The final solution is normally near the end, so read to the end before writing the resolution.
+8. Write plain text only. No HTML, no markdown, no numbering inside list items (numbering is added later).
+
+FIELDS
+- "problem": A detailed description of the issue or request: what the user was doing, what went wrong or what they needed, the symptoms, and the context (module, process, environment). Several sentences are fine.
+- "error_messages": Every exact error message or code mentioned. Empty list if none.
+- "affected_items": Every report, page, menu, module, table, field, document type, configuration or object involved, using the exact names from the ticket. Empty list if none.
+- "root_cause": The identified cause, in specific terms. "Not stated" if the ticket does not say.
+- "resolution_summary": 2-4 sentences describing what fixed the issue or what advice or workaround was given.
+- "resolution_steps": The complete ordered step-by-step procedure to fix or perform the task. Empty list only if the ticket contains no actions at all.
+- "additional_notes": Prerequisites, warnings, workarounds, limitations, things that did not work, how the fix was verified, follow-up actions, and related tickets or references. "Not stated" if none.
+- "keywords": 5-12 search keywords or phrases a user might type when looking for this issue (include error codes, report names and module names).
+
+Output strictly in JSON matching this schema:
+{
+  "problem": "text",
+  "error_messages": ["text"],
+  "affected_items": ["text"],
+  "root_cause": "text",
+  "resolution_summary": "text",
+  "resolution_steps": ["text"],
+  "additional_notes": "text",
+  "keywords": ["text"]
+}"""
 
 # JSON schema used by LM Studio to force valid output
 LMSTUDIO_SCHEMA = {
@@ -29,10 +74,19 @@ LMSTUDIO_SCHEMA = {
         "schema": {
             "type": "object",
             "properties": {
-                "summary": {"type": "string"},
-                "resolution": {"type": "string"}
+                "problem": {"type": "string"},
+                "error_messages": {"type": "array", "items": {"type": "string"}},
+                "affected_items": {"type": "array", "items": {"type": "string"}},
+                "root_cause": {"type": "string"},
+                "resolution_summary": {"type": "string"},
+                "resolution_steps": {"type": "array", "items": {"type": "string"}},
+                "additional_notes": {"type": "string"},
+                "keywords": {"type": "array", "items": {"type": "string"}}
             },
-            "required": ["summary", "resolution"]
+            "required": [
+                "problem", "error_messages", "affected_items", "root_cause",
+                "resolution_summary", "resolution_steps", "additional_notes", "keywords"
+            ]
         }
     }
 }
@@ -47,25 +101,67 @@ logging.basicConfig(
     ]
 )
 
+# Only real HTML tags are stripped, so text like <ItemNo> in an error message is kept
+HTML_TAGS = r'(?:p|div|span|br|b|i|u|strong|em|ul|ol|li|table|thead|tbody|tr|td|th|a|font|h[1-6]|img|pre|code|blockquote|hr)'
 
-def clean_input_text(text):
+
+def strip_html(text):
+    text = re.sub(rf'(?i)<br\s*/?>|</(?:p|div|li|tr|h[1-6]|pre|blockquote)>', '\n', text)
+    text = re.sub(r'(?i)<li(?:\s[^>]*)?>', '- ', text)
+    text = re.sub(rf'(?i)</?{HTML_TAGS}(?:\s[^>]*)?/?>', ' ', text)
+    return html.unescape(text).replace('\xa0', ' ')
+
+
+def truncate_middle(text, limit):
+    """Keep the start and (mostly) the end, because the resolution is usually at the end."""
+    if len(text) <= limit:
+        return text
+    head = limit // 3
+    tail = limit - head
+    return text[:head] + "\n[... MIDDLE TRUNCATED BY SCRIPT DUE TO LENGTH ...]\n" + text[-tail:]
+
+
+def clean_input_text(text, keep_lines=False, limit=None):
     if pd.isna(text):
         return ""
-    text = re.sub(r'&\w+;|\xa0|\n|\r', ' ', str(text))
-    text = re.sub(r'\s+', ' ', text)
-    text = text.strip()
-
-    # TRUNCATION LOGIC: Cut off massive logs so the AI doesn't choke
-    if len(text) > MAX_CHARS:
-        text = text[:MAX_CHARS] + "... [TRUNCATED BY SCRIPT DUE TO LENGTH]"
+    text = strip_html(str(text)).replace('\r\n', '\n').replace('\r', '\n')
+    if keep_lines:
+        lines = [re.sub(r'[ \t]+', ' ', ln).strip() for ln in text.split('\n')]
+        text = "\n".join(ln for ln in lines if ln)
+    else:
+        text = re.sub(r'\s+', ' ', text).strip()
+    if limit:
+        text = truncate_middle(text, limit)
     return text
 
 
 def clean_output_text(text):
-    """Make sure the AI output is plain text (no HTML tags, no extra whitespace)."""
-    text = re.sub(r'<[^>]+>', ' ', str(text))
+    """Make sure a piece of AI output is plain text (no HTML tags, no extra whitespace)."""
+    text = strip_html(str(text))
     text = re.sub(r'\s+', ' ', text)
     return text.strip()
+
+
+def as_text(value, default=""):
+    if value is None:
+        return default
+    if isinstance(value, list):
+        value = " ".join(str(v) for v in value)
+    return clean_output_text(value) or default
+
+
+def as_list(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    items = []
+    for v in value:
+        s = clean_output_text(v)
+        s = re.sub(r'^(\d+[.)]|[-*\u2022])\s+', '', s)  # remove numbering/bullets the model added
+        if s and s.lower() not in ("not stated", "n/a", "none", "not provided"):
+            items.append(s)
+    return items
 
 
 def safe_name(value):
@@ -73,24 +169,34 @@ def safe_name(value):
     return re.sub(r'[^\w\-.]', '_', str(value))
 
 
-def build_payload(config, prompt):
+def build_payload(config, user_prompt):
     if config["api_type"] == "lmstudio":
         # "/no_think" disables Qwen3's reasoning phase (faster, cleaner output)
-        user_prompt = prompt + "\n\n/no_think" if config.get("no_think") else prompt
+        if config.get("no_think"):
+            user_prompt += "\n\n/no_think"
         return {
             "model": config["model"],
-            "messages": [{"role": "user", "content": user_prompt}],
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt}
+            ],
             "temperature": 0.1,
+            "max_tokens": MAX_OUTPUT_TOKENS,
             "stream": False,
             "response_format": LMSTUDIO_SCHEMA
         }
     # Ollama
     return {
         "model": config["model"],
-        "prompt": prompt,
+        "system": SYSTEM_PROMPT,
+        "prompt": user_prompt,
         "stream": False,
         "format": "json",
-        "options": {"temperature": 0.1}
+        "options": {
+            "temperature": 0.1,
+            "num_ctx": NUM_CTX,
+            "num_predict": MAX_OUTPUT_TOKENS
+        }
     }
 
 
@@ -119,8 +225,8 @@ def log_failed(failed_file, ticket_number, ticket_name, reason):
 def process_single_ticket(index, row, session, config, failed_file):
     ticket_number = clean_input_text(row.get('Ticket Number', f'TKT-{index}'))
     ticket_name = clean_input_text(row.get('Ticket Name', ''))
-    description = clean_input_text(row.get('Description', ''))
-    log_notes = clean_input_text(row.get('Log Notes', ''))
+    description = clean_input_text(row.get('Description', ''), keep_lines=True, limit=MAX_CHARS)
+    log_notes = clean_input_text(row.get('Log Notes', ''), keep_lines=True, limit=MAX_CHARS)
 
     if not description and not log_notes:
         logging.info(f"Ticket {ticket_number} has blank Description/Log Notes. Processing using Ticket Name...")
@@ -131,32 +237,19 @@ def process_single_ticket(index, row, session, config, failed_file):
     elif not log_notes:
         log_notes = "Not provided."
 
-    prompt = f"""
-System: You are an expert IT service desk analyst creating entries for a technical Knowledge Base that an AI assistant will later search.
-Analyze the provided ticket context carefully to extract the problem summary and how it was handled.
-Write in plain text only. Do not use HTML, markdown, or bullet symbols.
+    user_prompt = f"""Create a detailed Knowledge Base entry from this ticket.
 
-### Ticket Context:
-Ticket Name: {ticket_name}
-Description: {description}
-Log Notes: {log_notes}
+### Ticket Name:
+{ticket_name}
 
-### Strict Guidelines:
-1. "summary": A clear 1-2 sentence description explaining the exact technical fault, error message, or user request.
+### Description:
+{description}
 
-2. "resolution": Summarize the actions taken to fix the issue, the root cause identified, or the advice/workaround provided to the customer as found in the Log Notes or Description.
-   - Be specific (mention errors, conflicts, or steps taken if present).
-   - If the log notes state that a fix was verified, or if troubleshooting details are present, synthesize them into a concise resolution statement.
-   - ONLY use "No explicit resolution found in ticket logs" if the text is completely blank or offers zero context on what happened.
-
-Output strictly in JSON format matching this schema:
-{{
-  "summary": "summary text",
-  "resolution": "resolution text"
-}}
+### Log Notes:
+{log_notes}
 """
 
-    payload = build_payload(config, prompt)
+    payload = build_payload(config, user_prompt)
 
     for attempt in range(MAX_RETRIES):
         try:
@@ -170,11 +263,7 @@ Output strictly in JSON format matching this schema:
             raw_output = extract_text(config, response.json())
 
             try:
-                parsed_data = json.loads(raw_output)
-                summary = clean_output_text(parsed_data.get("summary", "No summary"))
-                resolution = clean_output_text(
-                    parsed_data.get("resolution", "No explicit resolution found in ticket logs.")
-                )
+                parsed = json.loads(raw_output)
             except json.JSONDecodeError:
                 logging.warning(f"Ticket #{ticket_number}: Failed to parse JSON. Will be logged as failed.")
                 log_failed(failed_file, ticket_number, ticket_name, "JSON parse error")
@@ -185,8 +274,14 @@ Output strictly in JSON format matching this schema:
             return {
                 "ticket_number": ticket_number,
                 "title": ticket_name,
-                "summary": summary,
-                "resolution": resolution
+                "problem": as_text(parsed.get("problem"), "Not stated"),
+                "error_messages": as_list(parsed.get("error_messages")),
+                "affected_items": as_list(parsed.get("affected_items")),
+                "root_cause": as_text(parsed.get("root_cause"), "Not stated"),
+                "resolution_summary": as_text(parsed.get("resolution_summary"), "Not stated"),
+                "resolution_steps": as_list(parsed.get("resolution_steps")),
+                "additional_notes": as_text(parsed.get("additional_notes"), "Not stated"),
+                "keywords": as_list(parsed.get("keywords")),
             }
 
         # Handle purely TIMEOUT errors (Ticket is too hard/long)
@@ -220,13 +315,38 @@ Output strictly in JSON format matching this schema:
 
 
 def format_entry(res):
-    """Plain-text knowledge base entry."""
-    return (
-        f"Ticket Number: {res['ticket_number']}\n"
-        f"Title: {res['title']}\n"
-        f"Issue Summary: {res['summary']}\n"
-        f"Resolution: {res['resolution']}\n"
-    )
+    """Plain-text knowledge base entry. Empty sections are left out."""
+    lines = [
+        f"Ticket Number: {res['ticket_number']}",
+        f"Title: {res['title']}",
+        f"Problem: {res['problem']}",
+    ]
+
+    if res["error_messages"]:
+        lines.append("Error Messages:")
+        lines.extend(f"  - {m}" for m in res["error_messages"])
+
+    if res["affected_items"]:
+        lines.append("Affected Reports / Pages / Modules / Fields:")
+        lines.extend(f"  - {m}" for m in res["affected_items"])
+
+    if res["root_cause"].lower() != "not stated":
+        lines.append(f"Root Cause: {res['root_cause']}")
+
+    if res["resolution_summary"].lower() != "not stated":
+        lines.append(f"Resolution Summary: {res['resolution_summary']}")
+
+    if res["resolution_steps"]:
+        lines.append("Resolution Steps:")
+        lines.extend(f"  {i}. {s}" for i, s in enumerate(res["resolution_steps"], 1))
+
+    if res["additional_notes"].lower() != "not stated":
+        lines.append(f"Additional Notes: {res['additional_notes']}")
+
+    if res["keywords"]:
+        lines.append(f"Keywords: {', '.join(res['keywords'])}")
+
+    return "\n".join(lines) + "\n"
 
 
 def write_entry(res, output_path, split):
@@ -293,7 +413,7 @@ def ask_lmstudio_settings(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Convert helpdesk tickets into plain-text knowledge base files using Ollama or LM Studio.")
+    parser = argparse.ArgumentParser(description="Convert helpdesk tickets into detailed plain-text knowledge base files using Ollama or LM Studio.")
     parser.add_argument("input_file", help="CSV file containing tickets")
     parser.add_argument("--mode", choices=['remote', 'local', 'lmstudio'],
                         help="Bypass interactive prompt for automation")
@@ -309,10 +429,10 @@ def main():
     failed_file = f"failed_{base_name}.txt"
 
     if args.split:
-        output_path = f"kb_{base_name}"
+        output_path = f"kb_{base_name}_detailed"
         os.makedirs(output_path, exist_ok=True)
     else:
-        output_path = f"kb_{base_name}.txt"
+        output_path = f"kb_{base_name}_detailed.txt"
 
     # --- ENVIRONMENT SELECTOR ---
     mode = args.mode
