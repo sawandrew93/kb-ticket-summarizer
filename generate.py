@@ -20,7 +20,7 @@ MAX_RETRIES = 3
 MAX_CHARS = 5000          # Max characters per field (start and end are kept, middle is cut)
 MAX_OUTPUT_TOKENS = 2500  # Cap on the length of the AI answer
 NUM_CTX = 16384           # Context window requested from Ollama (LM Studio uses what you loaded)
-DEFAULT_LMSTUDIO_HOST = "192.168.46.240"
+DEFAULT_LMSTUDIO_HOST = "127.0.0.1"
 DEFAULT_LMSTUDIO_PORT = "1234"
 
 # --- SYSTEM PROMPT ---
