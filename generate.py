@@ -16,7 +16,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # --- CONFIGURATION (override in .env) ---
-# API_BASE_URL   e.g. https://llm.vanguardmm.com/v1   (must end at /v1 or equivalent)
+# API_BASE_URL   remote HTTPS base URL, e.g. https://host/v1  (asked if missing)
+# LOCAL_HOST     local server IP for HTTP mode                  (asked if missing)
+# LOCAL_PORT     local server port for HTTP mode                (asked if missing)
 # API_KEY        sent as "Authorization: Bearer <key>"
 # MODEL          model identifier as the server reports it
 # RESPONSE_FORMAT  json_schema | json_object | none   (default json_schema)
@@ -27,9 +29,7 @@ MAX_RETRIES = 3
 MAX_CHARS = 5000          # Max characters per field sent to the AI (start and end are kept)
 MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "2500"))
 STEP_MIN_OVERLAP = 0.6    # A step is kept only if this share of its words appear in the ticket
-DEFAULT_BASE_URL = "https://llm.vanguardmm.com/v1"
-DEFAULT_LOCAL_HOST = "192.168.46.240"
-DEFAULT_LOCAL_PORT = "1234"
+
 
 # --- SYSTEM PROMPT ---
 SYSTEM_PROMPT = """You are a data extraction tool for an IT service desk Knowledge Base. You do NOT write new content. You only copy and organize information that is already written in the ticket.
@@ -39,7 +39,8 @@ ABSOLUTE RULES
 2. If the ticket does not contain information for a field, return an empty list (or "Not stated" for text fields). Do not fill a field to look complete.
 3. Copy names, values and messages EXACTLY as written in the ticket (same spelling and wording): report names, page and menu names, field names, error messages, codes, commands, file names.
 4. Include ALL relevant detail from the ticket. Do not shorten steps or drop details.
-5. Do NOT include greetings, signatures, thanks, email headers, scheduling chatter, personal names, email addresses, phone numbers or passwords. Refer to roles instead ("the user", "support").
+5. Do NOT include greetings, signatures, thanks, email headers or scheduling chatter. Refer to roles instead ("the user", "support", "the customer").
+5a. NEVER include sensitive information, even if it is written in the ticket. This means: passwords, PINs, usernames, login IDs, API keys, tokens, license or activation keys, security answers, personal names, email addresses, phone numbers, home or office addresses, ID numbers, bank account or card numbers, customer or company names, and IP addresses, server names or private URLs of customer systems. Where such a value is part of an instruction, describe it generically (for example "enter the password" or "log in with the user's account"). Text already marked [REDACTED], [EMAIL], [IP], [PHONE] or [CARD] must not be copied into your answer.
 6. The log notes are usually a chronological conversation. The final solution is normally near the end, so read to the end first.
 7. Plain text only. No HTML, no markdown, no numbering inside list items.
 
@@ -103,6 +104,44 @@ def truncate_middle(text, limit):
     return text[:head] + "\n[... MIDDLE TRUNCATED BY SCRIPT DUE TO LENGTH ...]\n" + text[-tail:]
 
 
+# --- REDACTION: remove credentials and personal data in code, not only via the prompt ---
+CRED_WORDS = (r'(?:password|passwd|pwd|passcode|pin|otp|secret|token|api[ _-]?key|access[ _-]?key|'
+              r'license[ _-]?key|licence[ _-]?key|activation[ _-]?key|user[ _]?name|user[ _]?id|login(?:[ _]id)?)')
+
+
+def luhn_ok(digits):
+    total, alt = 0, False
+    for ch in reversed(digits):
+        d = int(ch)
+        if alt:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+        alt = not alt
+    return total % 10 == 0
+
+
+def _redact_card(m):
+    digits = re.sub(r'\D', '', m.group(0))
+    return '[CARD]' if 13 <= len(digits) <= 19 and luhn_ok(digits) else m.group(0)
+
+
+def redact(text):
+    """Mask credentials, emails, IPs, phone and card numbers before text is sent to or saved from the AI."""
+    if not text:
+        return text
+    text = re.sub(r'(?i)\bbearer[ \t]+[A-Za-z0-9\-._~+/=]{8,}', 'Bearer [REDACTED]', text)
+    # "password: xyz", "pwd = xyz", "token is xyz"  ->  value is masked
+    text = re.sub(rf'(?i)\b({CRED_WORDS})\b([ \t]*(?::|=|\bis\b)[ \t]*)(\S+)', r'\1\2[REDACTED]', text)
+    text = re.sub(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+', '[EMAIL]', text)
+    text = re.sub(r'\b(?:\d[ -]?){12,18}\d\b', _redact_card, text)
+    text = re.sub(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', '[IP]', text)
+    text = re.sub(r'(?i)\b(tel|phone|mobile|hp|whatsapp)\b([^\n\d+]{0,6})(\+?\d[\d \t().-]{6,}\d)', r'\1\2[PHONE]', text)
+    text = re.sub(r'(?<!\w)\+\d[\d \t().-]{7,}\d', '[PHONE]', text)
+    return text
+
+
 def clean_input_text(text, keep_lines=False, limit=None):
     if pd.isna(text):
         return ""
@@ -119,7 +158,7 @@ def clean_input_text(text, keep_lines=False, limit=None):
 
 def clean_output_text(text):
     """Make sure a piece of AI output is plain text (no HTML tags, no extra whitespace)."""
-    text = strip_html(str(text))
+    text = redact(strip_html(str(text)))
     text = re.sub(r'\s+', ' ', text)
     return text.strip()
 
@@ -215,10 +254,11 @@ def log_failed(failed_file, ticket_number, ticket_name, reason):
 
 def process_single_ticket(index, row, session, config, failed_file):
     ticket_number = clean_input_text(row.get('Ticket Number', f'TKT-{index}'))
-    ticket_name = clean_input_text(row.get('Ticket Name', ''))
+    ticket_name = redact(clean_input_text(row.get('Ticket Name', '')))
 
-    description = clean_input_text(row.get('Description', ''), keep_lines=True, limit=MAX_CHARS)
-    log_notes = clean_input_text(row.get('Log Notes', ''), keep_lines=True, limit=MAX_CHARS)
+    # Redaction happens BEFORE anything is sent to the AI server
+    description = redact(clean_input_text(row.get('Description', ''), keep_lines=True, limit=MAX_CHARS))
+    log_notes = redact(clean_input_text(row.get('Log Notes', ''), keep_lines=True, limit=MAX_CHARS))
 
     if not description and not log_notes:
         logging.info(f"Ticket {ticket_number} has blank Description/Log Notes. Processing using Ticket Name...")
@@ -371,26 +411,34 @@ def list_models(base_url, headers):
         return []
 
 
+def ask_required(prompt):
+    """Keep asking until the user types something."""
+    while True:
+        value = input(prompt).strip()
+        if value:
+            return value
+        print("This value is required.")
+
+
 def resolve_settings(args):
     """Base URL, API key and model: command line > .env > prompt."""
     local = False
     base_url = args.base_url
     if not base_url:
-        remote_url = os.getenv("API_BASE_URL") or DEFAULT_BASE_URL
         print("\n--- Select server ---")
-        print(f"1. Remote HTTPS ({remote_url})")
-        print("2. Local HTTP (enter IP and port, no SSL)")
+        print("1. Remote HTTPS")
+        print("2. Local HTTP (no SSL)")
         while True:
-            choice = input("Enter 1 or 2 [1]: ").strip() or "1"
+            choice = input("Enter 1 or 2: ").strip()
             if choice in ("1", "2"):
                 break
             print("Invalid choice. Please enter 1 or 2.")
         if choice == "1":
-            base_url = remote_url
+            base_url = os.getenv("API_BASE_URL") or ask_required("API base URL (e.g. https://host/v1): ")
         else:
-            host = input(f"Server IP [{DEFAULT_LOCAL_HOST}]: ").strip() or DEFAULT_LOCAL_HOST
+            host = os.getenv("LOCAL_HOST") or ask_required("Local server IP: ")
             host = re.sub(r'^https?://', '', host).rstrip('/')
-            port = input(f"Port [{DEFAULT_LOCAL_PORT}]: ").strip() or DEFAULT_LOCAL_PORT
+            port = os.getenv("LOCAL_PORT") or ask_required("Local server port: ")
             base_url = f"http://{host}:{port}/v1"
             local = True
     base_url = base_url.rstrip('/')
