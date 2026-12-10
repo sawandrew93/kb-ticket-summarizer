@@ -4,6 +4,7 @@ import os
 import re
 import html
 import csv
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
 # --- LOAD ENV VARIABLES ---
@@ -50,65 +51,74 @@ teams = models.execute_kw(db, uid, password,
     'helpdesk.team', 'read', [team_ids],
     {'fields': ['id', 'name']})
 
-print("\nFilter Options:")
-print("1. Filter by Assignee ID")
-print("2. Filter by Assignee ID AND Time Range")
-print("3. Filter by Helpdesk Team")
-print("4. Filter by Helpdesk Team AND Time Range")
+# --- FILTER INPUT HELPERS ---
+def ask_int(prompt):
+    """Ask for an integer; blank = skip (returns None)."""
+    while True:
+        raw = input(prompt).strip()
+        if not raw:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            print("Please enter a number, or leave blank to skip.")
 
-choice = input("Enter choice (1-4): ")
+def ask_date(prompt):
+    """Ask for a YYYY-MM-DD date; blank = skip (returns None)."""
+    while True:
+        raw = input(prompt).strip()
+        if not raw:
+            return None
+        try:
+            return datetime.strptime(raw, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            print("Invalid date, please use YYYY-MM-DD, or leave blank to skip.")
 
-if choice == "1":
-    print("\nAvailable Assignees:")
-    for u in users:
-        print(f"{u['id']} - {u['name']}")
-    assignee_id = int(input("Enter Assignee ID: "))
-    domain = [('user_id', '=', assignee_id)]
-    assignee_name = next((u['name'] for u in users if u['id'] == assignee_id), f"id{assignee_id}")
-    filename = f"tickets_assignee_{sanitize_name(assignee_name)}.csv"
+# --- FILTERS (leave any filter blank to skip it; filters can be combined) ---
+print("\nLeave a filter blank to skip it. Filters can be combined.")
 
-elif choice == "2":
-    print("\nAvailable Assignees:")
-    for u in users:
-        print(f"{u['id']} - {u['name']}")
-    assignee_id = int(input("Enter Assignee ID: "))
-    start_date = input("Enter Start Date (YYYY-MM-DD): ")
-    end_date = input("Enter End Date (YYYY-MM-DD): ")
-    domain = [
-        ('user_id', '=', assignee_id),
-        ('create_date', '>=', start_date),
-        ('create_date', '<=', end_date)
-    ]
-    assignee_name = next((u['name'] for u in users if u['id'] == assignee_id), f"id{assignee_id}")
-    filename = f"tickets_assignee_{sanitize_name(assignee_name)}_{start_date}_to_{end_date}.csv"
+print("\nAvailable Assignees:")
+for u in users:
+    print(f"{u['id']} - {u['name']}")
+assignee_id = ask_int("Enter Assignee ID (blank to skip): ")
 
-elif choice == "3":
-    print("\nAvailable Helpdesk Teams:")
-    for t in teams:
-        print(f"{t['id']} - {t['name']}")
-    team_id = int(input("Enter Helpdesk Team ID: "))
-    domain = [('team_id', '=', team_id)]
-    team_name = next((t['name'] for t in teams if t['id'] == team_id), f"id{team_id}")
-    filename = f"tickets_team_{sanitize_name(team_name)}.csv"
+print("\nAvailable Helpdesk Teams:")
+for t in teams:
+    print(f"{t['id']} - {t['name']}")
+team_id = ask_int("Enter Helpdesk Team ID (blank to skip): ")
 
-elif choice == "4":
-    print("\nAvailable Helpdesk Teams:")
-    for t in teams:
-        print(f"{t['id']} - {t['name']}")
-    team_id = int(input("Enter Helpdesk Team ID: "))
-    start_date = input("Enter Start Date (YYYY-MM-DD): ")
-    end_date = input("Enter End Date (YYYY-MM-DD): ")
-    domain = [
-        ('team_id', '=', team_id),
-        ('create_date', '>=', start_date),
-        ('create_date', '<=', end_date)
-    ]
-    team_name = next((t['name'] for t in teams if t['id'] == team_id), f"id{team_id}")
-    filename = f"tickets_team_{sanitize_name(team_name)}_{start_date}_to_{end_date}.csv"
+start_date = ask_date("Enter Start Date (YYYY-MM-DD, blank to skip): ")
+end_date = ask_date("Enter End Date (YYYY-MM-DD, blank to skip): ")
 
-else:
-    print("Invalid choice. Exiting.")
+if start_date and end_date and start_date > end_date:
+    print("Start date is after end date. Exiting.")
     exit()
+
+domain = []
+filename_parts = ["tickets"]
+
+if assignee_id:
+    domain.append(('user_id', '=', assignee_id))
+    assignee_name = next((u['name'] for u in users if u['id'] == assignee_id), f"id{assignee_id}")
+    filename_parts.append(f"assignee_{sanitize_name(assignee_name)}")
+
+if team_id:
+    domain.append(('team_id', '=', team_id))
+    team_name = next((t['name'] for t in teams if t['id'] == team_id), f"id{team_id}")
+    filename_parts.append(f"team_{sanitize_name(team_name)}")
+
+if start_date:
+    domain.append(('create_date', '>=', f"{start_date} 00:00:00"))
+if end_date:
+    # Inclusive end date: everything before midnight of the following day
+    next_day = (datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    domain.append(('create_date', '<', f"{next_day} 00:00:00"))
+if start_date or end_date:
+    filename_parts.append(f"{start_date or 'begin'}_to_{end_date or 'now'}")
+
+if len(filename_parts) == 1:
+    filename_parts.append("all")
+filename = "_".join(filename_parts) + ".csv"
 
 # --- FETCH FILTERED TICKETS ---
 tickets = models.execute_kw(
@@ -145,4 +155,3 @@ with open(filename, "w", newline="", encoding="utf-8") as csvfile:
         writer.writerow([ticket_number, ticket['name'], customer, assignee, team, desc, "\n".join(log_notes)])
 
 print(f"Export complete → {filename}")
-
