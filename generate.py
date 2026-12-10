@@ -9,20 +9,27 @@ import os
 import certifi
 import logging
 import sys
+from getpass import getpass
 from dotenv import load_dotenv
 
 # Load variables from .env file
 load_dotenv()
 
-# --- DEFAULT CONFIGURATION ---
-TIMEOUT_SECONDS = 600
+# --- CONFIGURATION (override in .env) ---
+# API_BASE_URL   e.g. https://llm.vanguardmm.com/v1   (must end at /v1 or equivalent)
+# API_KEY        sent as "Authorization: Bearer <key>"
+# MODEL          model identifier as the server reports it
+# RESPONSE_FORMAT  json_schema | json_object | none   (default json_schema)
+# NO_THINK       auto | true | false                    (default auto: on only for qwen3 models)
+# MAX_OUTPUT_TOKENS  raise to 6000+ for reasoning models (DeepSeek-R1 etc.)
+TIMEOUT_SECONDS = int(os.getenv("TIMEOUT_SECONDS", "600"))
 MAX_RETRIES = 3
 MAX_CHARS = 5000          # Max characters per field sent to the AI (start and end are kept)
-MAX_OUTPUT_TOKENS = 2500  # Cap on the length of the AI answer
-NUM_CTX = 16384           # Context window requested from Ollama (LM Studio uses what you loaded)
+MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "2500"))
 STEP_MIN_OVERLAP = 0.6    # A step is kept only if this share of its words appear in the ticket
-DEFAULT_LMSTUDIO_HOST = "192.168.46.240"
-DEFAULT_LMSTUDIO_PORT = "1234"
+DEFAULT_BASE_URL = "https://llm.vanguardmm.com/v1"
+DEFAULT_LOCAL_HOST = "192.168.46.240"
+DEFAULT_LOCAL_PORT = "1234"
 
 # --- SYSTEM PROMPT ---
 SYSTEM_PROMPT = """You are a data extraction tool for an IT service desk Knowledge Base. You do NOT write new content. You only copy and organize information that is already written in the ticket.
@@ -48,8 +55,8 @@ Output strictly in JSON matching this schema:
   "notes": "text"
 }"""
 
-# JSON schema used by LM Studio to force valid output
-LMSTUDIO_SCHEMA = {
+# JSON schema (used only when RESPONSE_FORMAT=json_schema)
+JSON_SCHEMA_FORMAT = {
     "type": "json_schema",
     "json_schema": {
         "name": "kb_extract",
@@ -166,41 +173,29 @@ def safe_name(value):
 
 
 def build_payload(config, user_prompt):
-    if config["api_type"] == "lmstudio":
-        # "/no_think" disables Qwen3's reasoning phase (faster, cleaner output)
-        if config.get("no_think"):
-            user_prompt += "\n\n/no_think"
-        return {
-            "model": config["model"],
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt}
-            ],
-            "temperature": 0,
-            "max_tokens": MAX_OUTPUT_TOKENS,
-            "stream": False,
-            "response_format": LMSTUDIO_SCHEMA
-        }
-    # Ollama
-    return {
+    """One OpenAI-compatible payload that works for LM Studio, Ollama /v1, DeepSeek, etc."""
+    if config["no_think"]:
+        user_prompt += "\n\n/no_think"   # Qwen3 only: skips the reasoning phase
+
+    payload = {
         "model": config["model"],
-        "system": SYSTEM_PROMPT,
-        "prompt": user_prompt,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt}
+        ],
+        "temperature": 0,
+        "max_tokens": MAX_OUTPUT_TOKENS,
         "stream": False,
-        "format": "json",
-        "options": {
-            "temperature": 0,
-            "num_ctx": NUM_CTX,
-            "num_predict": MAX_OUTPUT_TOKENS
-        }
     }
+    if config["response_format"] == "json_schema":
+        payload["response_format"] = JSON_SCHEMA_FORMAT
+    elif config["response_format"] == "json_object":
+        payload["response_format"] = {"type": "json_object"}
+    return payload
 
 
-def extract_text(config, response_json):
-    if config["api_type"] == "lmstudio":
-        text = response_json["choices"][0]["message"]["content"].strip()
-    else:
-        text = response_json.get("response", "").strip()
+def extract_text(response_json):
+    text = (response_json["choices"][0]["message"].get("content") or "").strip()
 
     # Remove any <think>...</think> block some models emit
     text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL).strip()
@@ -228,7 +223,7 @@ def process_single_ticket(index, row, session, config, failed_file):
     if not description and not log_notes:
         logging.info(f"Ticket {ticket_number} has blank Description/Log Notes. Processing using Ticket Name...")
 
-    user_prompt = f"""Extract the Knowledge Base information from this ticket. Copy only what is written in it.
+    user_prompt = f"""Extract the Knowledge Base information from this ticket. Copy only what is written in it. Respond with JSON only.
 
 ### Ticket Name:
 {ticket_name}
@@ -254,7 +249,7 @@ def process_single_ticket(index, row, session, config, failed_file):
                 timeout=TIMEOUT_SECONDS
             )
             response.raise_for_status()
-            raw_output = extract_text(config, response.json())
+            raw_output = extract_text(response.json())
 
             try:
                 parsed = json.loads(raw_output)
@@ -291,7 +286,23 @@ def process_single_ticket(index, row, session, config, failed_file):
                 logging.error("FATAL: AI server is unreachable.")
                 raise SystemExit(f"Halting execution to protect data. Server is down: {e}")
 
-        # Handle any other request errors (e.g. 500 Internal Server Error)
+        # Handle HTTP errors (bad key, unsupported response_format, server errors)
+        except requests.exceptions.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            if status in (401, 403):
+                raise SystemExit(f"Authentication failed (HTTP {status}). Check API_KEY.")
+            if status == 400 and "response_format" in payload:
+                # Server does not support this response_format: drop it for this and all later tickets
+                logging.warning("Server rejected response_format. Retrying without it.")
+                payload.pop("response_format")
+                config["response_format"] = "none"
+                continue
+            logging.warning(f"API Error on Ticket {ticket_number}: {e}")
+            if attempt == MAX_RETRIES - 1:
+                log_failed(failed_file, ticket_number, ticket_name, f"API error: {e}")
+                return None
+
+        # Handle any other request errors
         except requests.exceptions.RequestException as e:
             logging.warning(f"API Error on Ticket {ticket_number}: {e}")
             if attempt == MAX_RETRIES - 1:
@@ -302,6 +313,9 @@ def process_single_ticket(index, row, session, config, failed_file):
             logging.error(f"Ticket {ticket_number} failed with an unexpected coding error: {e}")
             log_failed(failed_file, ticket_number, ticket_name, f"Unexpected error: {e}")
             return None
+
+    log_failed(failed_file, ticket_number, ticket_name, "Failed after all retries")
+    return None
 
 
 def format_entry(res):
@@ -346,30 +360,56 @@ def load_processed(output_path, split):
     return processed
 
 
-def ask_lmstudio_settings(args):
-    """Ask for LM Studio IP, port and model (unless given as arguments)."""
-    host = args.host
-    if not host:
-        host = input(f"LM Studio server IP [{DEFAULT_LMSTUDIO_HOST}]: ").strip() or DEFAULT_LMSTUDIO_HOST
-    host = re.sub(r'^https?://', '', host).rstrip('/')
+def list_models(base_url, headers):
+    """Ask the server which models it offers (works on any OpenAI-compatible API)."""
+    try:
+        r = requests.get(f"{base_url}/models", headers=headers, timeout=15, verify=certifi.where())
+        r.raise_for_status()
+        return [m["id"] for m in r.json().get("data", []) if "embed" not in m["id"].lower()]
+    except Exception as e:
+        logging.warning(f"Could not list models from {base_url}: {e}")
+        return []
 
-    port = args.port
-    if not port:
-        port = input(f"LM Studio server port [{DEFAULT_LMSTUDIO_PORT}]: ").strip() or DEFAULT_LMSTUDIO_PORT
 
-    base_url = f"http://{host}:{port}"
+def resolve_settings(args):
+    """Base URL, API key and model: command line > .env > prompt."""
+    local = False
+    base_url = args.base_url
+    if not base_url:
+        remote_url = os.getenv("API_BASE_URL") or DEFAULT_BASE_URL
+        print("\n--- Select server ---")
+        print(f"1. Remote HTTPS ({remote_url})")
+        print("2. Local HTTP (enter IP and port, no SSL)")
+        while True:
+            choice = input("Enter 1 or 2 [1]: ").strip() or "1"
+            if choice in ("1", "2"):
+                break
+            print("Invalid choice. Please enter 1 or 2.")
+        if choice == "1":
+            base_url = remote_url
+        else:
+            host = input(f"Server IP [{DEFAULT_LOCAL_HOST}]: ").strip() or DEFAULT_LOCAL_HOST
+            host = re.sub(r'^https?://', '', host).rstrip('/')
+            port = input(f"Port [{DEFAULT_LOCAL_PORT}]: ").strip() or DEFAULT_LOCAL_PORT
+            base_url = f"http://{host}:{port}/v1"
+            local = True
+    base_url = base_url.rstrip('/')
+    # Never send the remote key from .env over plain http
+    local = local or base_url.startswith("http://")
 
-    model = args.model
+    api_key = args.api_key
+    if api_key is None and not local:
+        api_key = os.getenv("API_KEY")
+    if api_key is None:
+        api_key = getpass("API key (leave empty if none): ").strip()
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    model = args.model or os.getenv("MODEL")
     if not model:
-        # Try to list the models available on the server
-        models = []
-        try:
-            r = requests.get(f"{base_url}/v1/models", timeout=10)
-            r.raise_for_status()
-            models = [m["id"] for m in r.json().get("data", []) if "embed" not in m["id"].lower()]
-        except Exception as e:
-            logging.warning(f"Could not list models from {base_url}: {e}")
-
+        models = list_models(base_url, headers)
         if models:
             print("\nAvailable models:")
             for i, m in enumerate(models, 1):
@@ -381,19 +421,19 @@ def ask_lmstudio_settings(args):
                     break
                 print("Invalid choice.")
         else:
-            model = input("Enter model identifier (e.g. qwen/qwen3-4b): ").strip()
+            model = input("Enter model identifier: ").strip()
 
-    return base_url, model
+    return base_url, headers, model
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Convert helpdesk tickets into plain-text knowledge base files using Ollama or LM Studio.")
+    parser = argparse.ArgumentParser(description="Convert helpdesk tickets into plain-text knowledge base files using any OpenAI-compatible API (LM Studio, Ollama /v1, DeepSeek, Huawei Cloud, ...).")
     parser.add_argument("input_file", help="CSV file containing tickets")
-    parser.add_argument("--mode", choices=['remote', 'local', 'lmstudio'],
-                        help="Bypass interactive prompt for automation")
-    parser.add_argument("--host", help="LM Studio server IP (skips the prompt)")
-    parser.add_argument("--port", help="LM Studio server port (skips the prompt)")
-    parser.add_argument("--model", help="LM Studio model identifier (skips the prompt)")
+    parser.add_argument("--base-url", help="API base URL, e.g. https://llm.vanguardmm.com/v1 (overrides API_BASE_URL)")
+    parser.add_argument("--api-key", help="API key (overrides API_KEY; prefer .env so it stays out of shell history)")
+    parser.add_argument("--model", help="Model identifier (overrides MODEL)")
+    parser.add_argument("--response-format", choices=["json_schema", "json_object", "none"],
+                        help="Structured output mode (overrides RESPONSE_FORMAT)")
     parser.add_argument("--split", action="store_true",
                         help="Write one .txt file per ticket instead of a single file")
     args = parser.parse_args()
@@ -408,61 +448,20 @@ def main():
     else:
         output_path = f"kb_{base_name}_final.txt"
 
-    # --- ENVIRONMENT SELECTOR ---
-    mode = args.mode
-    if not mode:
-        print("\n--- Select Processing Environment ---")
-        print("1. Remote Secure Server (HTTPS + Nginx API Key)")
-        print("2. Local Default Server (HTTP 127.0.0.1:11434 - No SSL)")
-        print("3. LM Studio Server (HTTP, no SSL)")
+    base_url, headers, model_name = resolve_settings(args)
 
-        while True:
-            choice = input("\nEnter 1, 2 or 3: ").strip()
-            if choice == '1':
-                mode = 'remote'
-                break
-            elif choice == '2':
-                mode = 'local'
-                break
-            elif choice == '3':
-                mode = 'lmstudio'
-                break
-            else:
-                print("Invalid choice. Please enter 1, 2 or 3.")
+    response_format = (args.response_format or os.getenv("RESPONSE_FORMAT", "json_schema")).lower()
+    no_think_setting = os.getenv("NO_THINK", "auto").lower()
+    no_think = ("qwen3" in model_name.lower()) if no_think_setting == "auto" else no_think_setting == "true"
 
-    if mode == 'remote':
-        logging.info("Initializing REMOTE environment...")
-        config = {
-            "api_type": "ollama",
-            "url": os.getenv("OLLAMA_API"),
-            "model": os.getenv("MODEL"),
-            "headers": {
-                "X-API-Key": os.getenv("API_KEY"),
-                "Content-Type": "application/json"
-            },
-            "verify_ssl": certifi.where()
-        }
-    elif mode == 'lmstudio':
-        logging.info("Initializing LM STUDIO environment...")
-        base_url, model_name = ask_lmstudio_settings(args)
-        logging.info(f"Using LM Studio at {base_url} with model '{model_name}'")
-        config = {
-            "api_type": "lmstudio",
-            "url": f"{base_url}/v1/chat/completions",
-            "model": model_name,
-            "headers": {"Content-Type": "application/json"},
-            "verify_ssl": False,
-            "no_think": "qwen3" in model_name.lower()
-        }
-    else:
-        logging.info("Initializing LOCAL environment...")
-        config = {
-            "api_type": "ollama",
-            "url": "http://127.0.0.1:11434/api/generate",
-            "model": os.getenv("MODEL", "llama3"),
-            "headers": {"Content-Type": "application/json"},
-            "verify_ssl": False
-        }
+    logging.info(f"Using {base_url} with model '{model_name}' (response_format={response_format}, no_think={no_think})")
+    config = {
+        "url": f"{base_url}/chat/completions",
+        "model": model_name,
+        "headers": headers,
+        "response_format": response_format,
+        "no_think": no_think,
+    }
 
     logging.info(f"Reading input file: {input_file}...")
     try:
@@ -481,7 +480,7 @@ def main():
     logging.info(f"Starting processing for {total_tickets} tickets...")
 
     with requests.Session() as session:
-        session.verify = config["verify_ssl"]
+        session.verify = certifi.where() if base_url.startswith("https") else False
 
         try:
             for index, row in df.iterrows():
