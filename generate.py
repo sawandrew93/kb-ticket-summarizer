@@ -29,25 +29,21 @@ SYSTEM_PROMPT = """You are a data extraction tool for an IT service desk Knowled
 
 ABSOLUTE RULES
 1. Use ONLY text found in the ticket. NEVER invent, guess, infer or add anything: no names, menus, reports, settings, steps or causes that are not written in the ticket.
-2. If a field has nothing in the ticket, return an empty list (or "Not stated" for text fields). An empty field is correct and expected. Do not fill it to look complete.
-3. Copy names and messages EXACTLY as written in the ticket (same spelling and wording): report names, page and menu names, field names, error messages, codes, commands, file names, values.
+2. If the ticket does not contain information for a field, return an empty list (or "Not stated" for text fields). Do not fill a field to look complete.
+3. Copy names, values and messages EXACTLY as written in the ticket (same spelling and wording): report names, page and menu names, field names, error messages, codes, commands, file names.
 4. Include ALL relevant detail from the ticket. Do not shorten steps or drop details.
 5. Do NOT include greetings, signatures, thanks, email headers, scheduling chatter, personal names, email addresses, phone numbers or passwords. Refer to roles instead ("the user", "support").
 6. The log notes are usually a chronological conversation. The final solution is normally near the end, so read to the end first.
 7. Plain text only. No HTML, no markdown, no numbering inside list items.
 
 FIELDS
-- "problem": What the user reported or needed, using the ticket's own wording as closely as possible. Include symptoms and context that are stated.
-- "error_messages": Each error message or error code that appears in the ticket, copied word for word. Empty list if none.
-- "items_mentioned": Each report, page, screen, menu path, module, table, field or setting that is explicitly named in the ticket, copied exactly. Do not add related items that are not named. Empty list if none.
-- "resolution_steps": Every action or instruction given to solve the issue or perform the task, in the order stated in the ticket, one action per item, keeping the ticket's wording and values. Include steps and guides that support gave to the customer. Empty list if the ticket states no actions.
+- "problem": What the user reported or needed, using the ticket's own wording as closely as possible. Include the symptoms and context that are stated, and any exact error messages, copied word for word.
+- "resolution_steps": Every action or instruction given to solve the issue or perform the task, in the order stated in the ticket, one action per item, keeping the ticket's wording, names and values. Include steps and guides that support gave to the customer. Empty list if the ticket states no actions.
 - "notes": Other relevant facts stated in the ticket: causes that are explicitly stated, prerequisites, warnings, things that were tried and did NOT work (mark them as not working), and confirmation that the fix worked. "Not stated" if none.
 
 Output strictly in JSON matching this schema:
 {
   "problem": "text",
-  "error_messages": ["text"],
-  "items_mentioned": ["text"],
   "resolution_steps": ["text"],
   "notes": "text"
 }"""
@@ -62,12 +58,10 @@ LMSTUDIO_SCHEMA = {
             "type": "object",
             "properties": {
                 "problem": {"type": "string"},
-                "error_messages": {"type": "array", "items": {"type": "string"}},
-                "items_mentioned": {"type": "array", "items": {"type": "string"}},
                 "resolution_steps": {"type": "array", "items": {"type": "string"}},
                 "notes": {"type": "string"}
             },
-            "required": ["problem", "error_messages", "items_mentioned", "resolution_steps", "notes"]
+            "required": ["problem", "resolution_steps", "notes"]
         }
     }
 }
@@ -145,23 +139,9 @@ def as_list(value):
     return items
 
 
-# --- VERIFICATION: remove anything the AI wrote that is not in the ticket ---
+# --- VERIFICATION: remove steps that are not supported by the ticket ---
 def norm(text):
-    """Lowercase and reduce to words so small punctuation/spacing differences do not matter."""
     return re.sub(r'[^\w]+', ' ', str(text).lower()).strip()
-
-
-def keep_if_verbatim(items, source_norm, label, ticket_number):
-    """Keep only items whose exact text appears in the ticket."""
-    padded_source = f" {source_norm} "
-    kept = []
-    for item in items:
-        n = norm(item)
-        if n and f" {n} " in padded_source:
-            kept.append(item)
-        else:
-            logging.warning(f"Ticket {ticket_number}: removed {label} not found in ticket: {item!r}")
-    return kept
 
 
 def keep_if_supported(steps, source_words, ticket_number):
@@ -242,21 +222,11 @@ def process_single_ticket(index, row, session, config, failed_file):
     ticket_number = clean_input_text(row.get('Ticket Number', f'TKT-{index}'))
     ticket_name = clean_input_text(row.get('Ticket Name', ''))
 
-    # Full text (kept for the "original ticket text" section of the output)
-    description_full = clean_input_text(row.get('Description', ''), keep_lines=True)
-    log_notes_full = clean_input_text(row.get('Log Notes', ''), keep_lines=True)
-
-    # Text actually sent to the AI (long text is shortened in the middle)
-    description = truncate_middle(description_full, MAX_CHARS)
-    log_notes = truncate_middle(log_notes_full, MAX_CHARS)
+    description = clean_input_text(row.get('Description', ''), keep_lines=True, limit=MAX_CHARS)
+    log_notes = clean_input_text(row.get('Log Notes', ''), keep_lines=True, limit=MAX_CHARS)
 
     if not description and not log_notes:
         logging.info(f"Ticket {ticket_number} has blank Description/Log Notes. Processing using Ticket Name...")
-        description_ai = "Not provided."
-        log_notes_ai = "Not provided."
-    else:
-        description_ai = description or "Not provided."
-        log_notes_ai = log_notes or "Not provided."
 
     user_prompt = f"""Extract the Knowledge Base information from this ticket. Copy only what is written in it.
 
@@ -264,16 +234,14 @@ def process_single_ticket(index, row, session, config, failed_file):
 {ticket_name}
 
 ### Description:
-{description_ai}
+{description or "Not provided."}
 
 ### Log Notes:
-{log_notes_ai}
+{log_notes or "Not provided."}
 """
 
-    # Everything the AI was allowed to see. Its answer is checked against this.
-    source_text = f"{ticket_name}\n{description}\n{log_notes}"
-    source_norm = norm(source_text)
-    source_words = set(source_norm.split())
+    # Everything the AI was allowed to see. Its steps are checked against this.
+    source_words = set(norm(f"{ticket_name}\n{description}\n{log_notes}").split())
 
     payload = build_payload(config, user_prompt)
 
@@ -298,18 +266,12 @@ def process_single_ticket(index, row, session, config, failed_file):
             logging.info(f"SUCCESS - Ticket {ticket_number}: {ticket_name}")
 
             return {
-                "ticket_number": ticket_number,
-                "title": ticket_name,
+                "ticket_number": ticket_number,   # copied from the CSV, not AI-generated
+                "title": ticket_name,             # copied from the CSV, not AI-generated
                 "problem": as_text(parsed.get("problem"), "Not stated"),
-                "error_messages": keep_if_verbatim(
-                    as_list(parsed.get("error_messages")), source_norm, "error message", ticket_number),
-                "items_mentioned": keep_if_verbatim(
-                    as_list(parsed.get("items_mentioned")), source_norm, "item", ticket_number),
                 "resolution_steps": keep_if_supported(
                     as_list(parsed.get("resolution_steps")), source_words, ticket_number),
                 "notes": as_text(parsed.get("notes"), "Not stated"),
-                "original_description": description_full,
-                "original_log_notes": log_notes_full,
             }
 
         # Handle purely TIMEOUT errors (Ticket is too hard/long)
@@ -342,44 +304,27 @@ def process_single_ticket(index, row, session, config, failed_file):
             return None
 
 
-def format_entry(res, include_original):
-    """Plain-text knowledge base entry. Empty sections are left out."""
+def format_entry(res):
+    """Plain-text knowledge base entry with exactly 5 parts."""
     lines = [
         f"Ticket Number: {res['ticket_number']}",
         f"Title: {res['title']}",
         f"Problem: {res['problem']}",
     ]
 
-    if res["error_messages"]:
-        lines.append("Error Messages:")
-        lines.extend(f"  - {m}" for m in res["error_messages"])
-
-    if res["items_mentioned"]:
-        lines.append("Reports / Pages / Items Mentioned In Ticket:")
-        lines.extend(f"  - {m}" for m in res["items_mentioned"])
-
     if res["resolution_steps"]:
         lines.append("Resolution Steps:")
         lines.extend(f"  {i}. {s}" for i, s in enumerate(res["resolution_steps"], 1))
+    else:
+        lines.append("Resolution Steps: Not stated")
 
-    if res["notes"].lower() != "not stated":
-        lines.append(f"Notes: {res['notes']}")
-
-    if include_original:
-        if res["original_description"]:
-            lines.append("")
-            lines.append("Original Ticket Description:")
-            lines.append(res["original_description"])
-        if res["original_log_notes"]:
-            lines.append("")
-            lines.append("Original Ticket Log Notes:")
-            lines.append(res["original_log_notes"])
+    lines.append(f"Notes: {res['notes']}")
 
     return "\n".join(lines) + "\n"
 
 
-def write_entry(res, output_path, split, include_original):
-    entry = format_entry(res, include_original)
+def write_entry(res, output_path, split):
+    entry = format_entry(res)
     if split:
         file_path = os.path.join(output_path, f"{safe_name(res['ticket_number'])}.txt")
         with open(file_path, "w", encoding="utf-8") as f:
@@ -442,7 +387,7 @@ def ask_lmstudio_settings(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Convert helpdesk tickets into verified plain-text knowledge base files using Ollama or LM Studio.")
+    parser = argparse.ArgumentParser(description="Convert helpdesk tickets into plain-text knowledge base files using Ollama or LM Studio.")
     parser.add_argument("input_file", help="CSV file containing tickets")
     parser.add_argument("--mode", choices=['remote', 'local', 'lmstudio'],
                         help="Bypass interactive prompt for automation")
@@ -451,21 +396,17 @@ def main():
     parser.add_argument("--model", help="LM Studio model identifier (skips the prompt)")
     parser.add_argument("--split", action="store_true",
                         help="Write one .txt file per ticket instead of a single file")
-    parser.add_argument("--no-original", action="store_true",
-                        help="Do not append the original ticket Description and Log Notes to each entry")
     args = parser.parse_args()
-
-    include_original = not args.no_original
 
     input_file = args.input_file
     base_name = os.path.splitext(os.path.basename(input_file))[0]
     failed_file = f"failed_{base_name}.txt"
 
     if args.split:
-        output_path = f"kb_{base_name}_verified"
+        output_path = f"kb_{base_name}_final"
         os.makedirs(output_path, exist_ok=True)
     else:
-        output_path = f"kb_{base_name}_verified.txt"
+        output_path = f"kb_{base_name}_final.txt"
 
     # --- ENVIRONMENT SELECTOR ---
     mode = args.mode
@@ -555,7 +496,7 @@ def main():
                 res = process_single_ticket(index, row, session, config, failed_file)
 
                 if res:
-                    write_entry(res, output_path, args.split, include_original)
+                    write_entry(res, output_path, args.split)
                     processed_count += 1
 
         except KeyboardInterrupt:
